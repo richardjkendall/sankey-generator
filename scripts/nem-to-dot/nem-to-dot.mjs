@@ -50,10 +50,12 @@ const FUEL_BUCKET = {
   solar_utility: 'Solar (utility)', solar_thermal: 'Solar (utility)', solar: 'Solar (utility)',
   solar_rooftop: 'Rooftop Solar',
   bioenergy_biomass: 'Bioenergy', bioenergy_biogas: 'Bioenergy',
-  battery: 'Battery', battery_discharging: 'Battery', aggregator_vpp: 'Battery',
+  battery_discharging: 'Battery', aggregator_vpp: 'Battery',
   nuclear: 'Other', other: 'Other',
-  // loads / self-computed — never a generation source, so skipped:
-  battery_charging: null, pumps: null, aggregator_dr: null,
+  // loads / nets / self-computed — never a generation source, so skipped.
+  // `battery` is the NET (charge+discharge); we count only battery_discharging
+  // to avoid double-counting where the net is positive.
+  battery: null, battery_charging: null, pumps: null, aggregator_dr: null,
   imports: null, exports: null, interconnector: null,
 }
 // left-to-right order of source rows in the diagram (unknown codes fall to 'Other')
@@ -114,12 +116,16 @@ export function analyse(snapshot) {
   //   from net interchange but still shown as a source into local consumption.
   const der = {}
   for (const reg of regions) {
-    const src = snapshot.regions[reg].sources || {}
+    const r = snapshot.regions[reg]
+    const src = r.sources || {}
     const totalGen = Object.values(src).reduce((a, b) => a + b, 0)
     const rooftop = src['Rooftop Solar'] || 0
-    const demandOp = snapshot.regions[reg].demandOp || 0
+    const demandOp = r.demandOp || 0
     const gridGen = totalGen - rooftop
-    der[reg] = { src, totalGen, rooftop, demandOp, gridGen, netExport: gridGen - demandOp }
+    // Prefer measured interconnector flow; fall back to gen−demand (used by the
+    // demo fixture, which has no flow data but is internally consistent).
+    const netExport = r.netInterchange != null ? r.netInterchange : gridGen - demandOp
+    der[reg] = { src, totalGen, rooftop, demandOp, gridGen, netExport }
   }
 
   const netExport = Object.fromEntries(regions.map(reg => [reg, der[reg].netExport]))
@@ -129,13 +135,16 @@ export function analyse(snapshot) {
   const inc = Object.fromEntries(regions.map(reg => [reg, 0]))
   for (const f of flows) { out[f.from] += f.mw; inc[f.to] += f.mw }
 
+  // consumption served in each region = generation kept in-region + imports.
+  for (const reg of regions) der[reg].consumption = der[reg].totalGen - out[reg] + inc[reg]
+
   const sourceTotals = {}
   for (const reg of regions)
     for (const [label, mw] of Object.entries(der[reg].src))
       sourceTotals[label] = (sourceTotals[label] || 0) + mw
 
-  // sum of net exports should be ~0; a large residual means gen and demand are
-  // on inconsistent bases (it gets silently absorbed at the VIC hub).
+  // Net interchange should sum to ~0; a large residual means the flow data is
+  // missing/misread (it gets silently absorbed at the VIC hub).
   const imbalance = regions.reduce((s, reg) => s + der[reg].netExport, 0)
   return { regions, der, netExport, flows, out, inc, sourceTotals, imbalance }
 }
@@ -204,41 +213,57 @@ function latestValue(result) {
   return 0
 }
 
-// response.data -> [ series ] ; series.results -> [ { columns, data } ]
+// response.data -> [ series (per metric) ] ; series.results -> [ { columns, data } ]
+// pick receives (region, columns, latestValue, metric).
 function eachSeries(response, pick) {
   for (const series of response?.data || []) {
+    const metric = series?.metric
     for (const res of series?.results || []) {
       const cols = res.columns || res.groupings || {}
       const region = REGION_OF[cols.network_region] || REGION_OF[cols.region]
       if (!region) continue
-      pick(region, cols, latestValue(res))
+      pick(region, cols, latestValue(res), metric)
     }
   }
 }
 
-// Turn the two raw API responses into a normalised snapshot. Pure — no network,
-// so it can be tested with synthetic payloads.
-export function buildSnapshot(powerResponse, demandResponse, timeIso) {
+// Turn the raw API responses into a normalised snapshot. Pure — no network, so
+// it can be tested with synthetic payloads. `flowResponse` carries the measured
+// interconnector flow (flow_imports/flow_exports per region); `demandResponse`
+// is kept only as a diagnostic cross-check.
+export function buildSnapshot(powerResponse, flowResponse, demandResponse, timeIso) {
   const regions = {}
-  for (const reg of REGIONS) regions[reg] = { sources: {}, demandOp: 0 }
+  for (const reg of REGIONS) regions[reg] = { sources: {}, imports: 0, exports: 0, demandOp: 0 }
 
   eachSeries(powerResponse, (region, cols, mw) => {
     if (mw <= 0) return                                  // ignore loads / no output
     const code = cols.fueltech || cols.fueltech_group || cols.fueltech_id
     const bucket = code in FUEL_BUCKET ? FUEL_BUCKET[code] : 'Other'
-    if (!bucket) return                                  // explicit load code -> skip
+    if (!bucket) return                                  // explicit load / net code -> skip
     regions[region].sources[bucket] = (regions[region].sources[bucket] || 0) + mw
   })
+
+  eachSeries(flowResponse, (region, _cols, mw, metric) => {
+    if (metric === 'flow_imports') regions[region].imports = Math.abs(mw)
+    else if (metric === 'flow_exports') regions[region].exports = Math.abs(mw)
+  })
+
   eachSeries(demandResponse, (region, _cols, mw) => {
     regions[region].demandOp = mw
   })
+
+  // Measured net interchange (positive = net exporter). This — not gen−demand —
+  // is what drives the interconnector layer, so battery charging and losses
+  // (which make gen exceed demand) can't inflate the corridor flows.
+  for (const reg of REGIONS)
+    regions[reg].netInterchange = regions[reg].exports - regions[reg].imports
 
   return { time: timeIso, regions }
 }
 
 // Dump the raw API series so we can see exactly what the feed returned per
 // region (used by --debug to diagnose implausible values).
-function dumpRaw(powerResponse, demandResponse) {
+function dumpRaw(powerResponse, flowResponse, demandResponse) {
   console.error('\n--- raw generation by region/fueltech (latest MW) ---')
   const byRegion = {}
   eachSeries(powerResponse, (region, cols, mw) => {
@@ -247,15 +272,13 @@ function dumpRaw(powerResponse, demandResponse) {
   })
   for (const reg of REGIONS) if (byRegion[reg]) console.error(`  ${reg}: ${byRegion[reg].join(', ')}`)
 
-  console.error('\n--- raw demand series tail per region (last points) ---')
-  for (const series of demandResponse?.data || []) {
-    for (const res of series?.results || []) {
-      const region = REGION_OF[(res.columns || {}).network_region]
-      if (!region) continue
-      const tail = (res.data || []).slice(-6).map(p => (Array.isArray(p) ? p[1] : p?.value)).join(', ')
-      console.error(`  ${region}: [${tail}]`)
-    }
-  }
+  console.error('\n--- raw flow imports/exports per region (latest MW) ---')
+  const flow = {}
+  eachSeries(flowResponse, (region, _cols, mw, metric) => {
+    ;(flow[region] ||= {})[metric] = Math.round(mw)
+  })
+  for (const reg of REGIONS) if (flow[reg]) console.error(`  ${reg}: ${JSON.stringify(flow[reg])}`)
+
   console.error('')
 }
 
@@ -286,33 +309,40 @@ async function fetchLive({ debug = false } = {}) {
 
   // NOTE: 0.9.x uses `secondaryGrouping` (singular, an array), not `secondaryGroupings`.
   const power = await client.getNetworkData('NEM', ['power'], { ...window, secondaryGrouping: ['fueltech'] })
+  // Measured interconnector flow + demand (for a diagnostic cross-check).
+  const flow = await client.getMarket('NEM', ['flow_imports', 'flow_exports'], { ...window })
   const demand = await client.getMarket('NEM', ['demand'], { ...window })
 
-  if (debug) dumpRaw(power.response, demand.response)
-  return buildSnapshot(power.response, demand.response, new Date().toISOString())
+  if (debug) dumpRaw(power.response, flow.response, demand.response)
+  return buildSnapshot(power.response, flow.response, demand.response, new Date().toISOString())
 }
 
 // Per-region summary + physical sanity checks, printed to stderr.
 function printDiagnostics(snapshot) {
   const { regions, der, flows, imbalance } = analyse(snapshot)
   const pad = (s, n) => String(s).padStart(n)
-  console.error('\n  region   gen(grid)   rooftop   demand   net export')
-  let genT = 0, demT = 0
+  console.error('\n  region     gen   net export   consumption   reported demand')
   for (const reg of regions) {
     const d = der[reg]
-    genT += d.gridGen; demT += d.demandOp
     const sign = d.netExport >= 0 ? '+' : ''
-    console.error(`  ${reg.padEnd(6)} ${pad(Math.round(d.gridGen), 9)} ${pad(Math.round(d.rooftop), 9)} ${pad(Math.round(d.demandOp), 8)} ${pad(sign + Math.round(d.netExport), 12)}`)
+    console.error(
+      `  ${reg.padEnd(5)} ${pad(Math.round(d.totalGen), 6)} ${pad(sign + Math.round(d.netExport), 12)} ${pad(Math.round(d.consumption), 13)} ${pad(Math.round(d.demandOp), 17)}`,
+    )
   }
-  console.error(`  ${'NEM'.padEnd(6)} ${pad(Math.round(genT), 9)} ${''.padEnd(9)} ${pad(Math.round(demT), 8)}`)
   console.error('\n  corridor flows:')
   for (const f of flows) {
     const cap = CORRIDOR_CAP[f.id]
     const warn = cap && f.mw > cap ? `  ⚠ exceeds ~${cap} MW nominal limit` : ''
     console.error(`    ${f.from} → ${f.to}: ${Math.round(f.mw)} MW${warn}`)
   }
-  if (Math.abs(imbalance) > 50)
-    console.error(`\n  ⚠ gen−demand imbalance ${Math.round(imbalance)} MW: generation and demand look to be on inconsistent bases; some region's numbers are off.`)
+  if (Math.abs(imbalance) > 100)
+    console.error(`\n  ⚠ net interchange sums to ${Math.round(imbalance)} MW (should be ~0): flow data looks missing or misread.`)
+
+  // Detect a silent flow-metric failure: measured flow fields present but all zero.
+  const hasFlowFields = regions.some(reg => snapshot.regions[reg].imports != null)
+  const totalFlow = regions.reduce((s, reg) => s + (snapshot.regions[reg].imports || 0) + (snapshot.regions[reg].exports || 0), 0)
+  if (hasFlowFields && totalFlow === 0)
+    console.error('  ⚠ no interconnector flow returned (flow_imports/flow_exports empty): regions shown as islanded. Re-run with --debug to inspect.')
   console.error('')
 }
 

@@ -74,10 +74,20 @@ interchange alone fixes every corridor's flow *and* direction — which flips in
 real time as the market moves — without needing per-interconnector data. The
 four corridors aggregate the physical links (e.g. SA–VIC = Heywood + Murraylink).
 
-Net interchange is computed on a **grid basis** (`grid generation − operational
-demand`). Rooftop solar is behind-the-meter, so it is excluded from interchange
-but still shown as a source feeding local consumption — otherwise the
-interconnector flows would be overstated.
+Per-region net interchange comes from OpenElectricity's **measured**
+`flow_imports` / `flow_exports` metrics — not from `generation − demand`. That
+matters: across the NEM, generation exceeds operational demand by ~2 GW at any
+time because of transmission losses and battery/pumped-hydro charging, so
+`gen − demand` is *not* net export and using it overstates the corridor flows
+past their physical limits. The measured flow avoids that entirely.
+
+Each region's **consumption** is then derived as `generation − exports +
+imports`, so the diagram is energy-balanced. Rooftop solar is included as a
+source (it's part of what the region consumed); the run also prints the reported
+operational demand alongside as a cross-check (the two differ by rooftop + losses).
+
+The `--demo` fixture has no flow data, so it falls back to `gen − demand`; that
+fixture is deliberately constructed to balance.
 
 ## If the live numbers ever look off
 

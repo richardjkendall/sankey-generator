@@ -22,35 +22,45 @@ const ok = (name) => { console.log('  ok -', name); passed++ }
 
 // --- 2. buildSnapshot from a synthetic API payload ---
 // Helpers to mimic the OpenElectricity ITimeSeriesResponse shape.
-const series = (results) => ({ data: [{ results }] })
+const oneMetric = (results, metric) => ({ data: [{ metric, results }] })
 const res = (region, fueltech, points) => ({ columns: { network_region: region, fueltech }, data: points })
+const rres = (region, points) => ({ columns: { network_region: region }, data: points })
 
-const power = series([
-  // NSW: trailing null must be ignored -> 5200; two gas techs merge -> Gas 300; a load must be skipped
+const power = oneMetric([
+  // NSW: trailing null must be ignored -> 5200; two gas techs merge -> Gas 300; loads/nets skipped
   res('NSW1', 'coal_black', [['t1', 5100], ['t2', 5200], ['t3', null]]),
   res('NSW1', 'gas_ccgt', [['t2', 200]]),
   res('NSW1', 'gas_ocgt', [['t2', 100]]),
   res('NSW1', 'solar_rooftop', [['t2', 2100]]),
   res('NSW1', 'battery_charging', [['t2', 400]]),   // load -> skipped
+  res('NSW1', 'battery', [['t2', -350]]),           // net battery -> skipped (avoids double count)
+  res('NSW1', 'battery_discharging', [['t2', 50]]), // the only battery generation -> 50
   res('NSW1', 'wind', [['t2', 700]]),
   // VIC
   res('VIC1', 'coal_brown', [['t2', 3200]]),
   res('VIC1', 'solar_rooftop', [['t2', 550]]),
   res('VIC1', 'wind', [['t2', 800]]),
-])
-const demand = series([
-  res('NSW1', undefined, [['t2', 7000]]),
-  res('VIC1', undefined, [['t2', 4000]]),
-])
+], 'power')
+// measured flow: NSW imports 900, exports 300 -> net export -600
+const flow = { data: [
+  { metric: 'flow_imports', results: [rres('NSW1', [['t2', 900]]), rres('VIC1', [['t2', 200]])] },
+  { metric: 'flow_exports', results: [rres('NSW1', [['t2', 300]]), rres('VIC1', [['t2', 800]])] },
+] }
+const demand = oneMetric([
+  rres('NSW1', [['t2', 7000]]),
+  rres('VIC1', [['t2', 4000]]),
+], 'demand')
 
-const snap = buildSnapshot(power, demand, '2026-07-09T12:00:00Z')
+const snap = buildSnapshot(power, flow, demand, '2026-07-09T12:00:00Z')
 
 assert.equal(snap.regions.NSW.sources['Black Coal'], 5200, 'trailing null ignored')
 assert.equal(snap.regions.NSW.sources['Gas'], 300, 'gas techs merged')
 assert.equal(snap.regions.NSW.sources['Rooftop Solar'], 2100)
-assert.equal(snap.regions.NSW.sources['Battery'], undefined, 'battery_charging skipped')
+assert.equal(snap.regions.NSW.sources['Battery'], 50, 'only battery_discharging counts (net + charging skipped)')
 assert.equal(snap.regions.NSW.demandOp, 7000)
-ok('buildSnapshot normalises fueltech codes, merges, skips loads, ignores nulls')
+assert.equal(snap.regions.NSW.netInterchange, -600, 'net interchange = exports - imports')
+assert.equal(snap.regions.VIC.netInterchange, 600, 'VIC net export = 800 - 200')
+ok('buildSnapshot normalises fuel, merges, skips loads/nets, and reads measured flow')
 
 // --- 3. DOT parses and every node balances (max in/out consistent) ---
 {
