@@ -101,8 +101,12 @@ const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, 
  * }
  * `sources` includes rooftop; `demandOp` is operational (grid) demand.
  */
-export function snapshotToDot(snapshot, { round = true } = {}) {
-  const r = n => (round ? Math.round(n) : n)
+// Approximate nominal corridor transfer limits (MW), for sanity warnings only.
+// SA–VIC = Heywood + Murraylink; QLD–NSW = QNI + Terranora; VIC–TAS = Basslink.
+export const CORRIDOR_CAP = { QN: 1500, NV: 1900, SV: 870, VT: 500 }
+
+// Derive per-region quantities and corridor flows from a snapshot. Pure.
+export function analyse(snapshot) {
   const regions = REGIONS.filter(x => snapshot.regions[x])
 
   // Per-region derived quantities on a physically-consistent grid basis:
@@ -115,22 +119,30 @@ export function snapshotToDot(snapshot, { round = true } = {}) {
     const rooftop = src['Rooftop Solar'] || 0
     const demandOp = snapshot.regions[reg].demandOp || 0
     const gridGen = totalGen - rooftop
-    der[reg] = { src, totalGen, rooftop, demandOp, netExport: gridGen - demandOp }
+    der[reg] = { src, totalGen, rooftop, demandOp, gridGen, netExport: gridGen - demandOp }
   }
 
   const netExport = Object.fromEntries(regions.map(reg => [reg, der[reg].netExport]))
   const flows = corridorFlows(netExport).filter(f => regions.includes(f.from) && regions.includes(f.to))
 
-  // exports/imports per region from the corridor flows
   const out = Object.fromEntries(regions.map(reg => [reg, 0]))
   const inc = Object.fromEntries(regions.map(reg => [reg, 0]))
   for (const f of flows) { out[f.from] += f.mw; inc[f.to] += f.mw }
 
-  // national source totals (for the first column)
   const sourceTotals = {}
   for (const reg of regions)
     for (const [label, mw] of Object.entries(der[reg].src))
       sourceTotals[label] = (sourceTotals[label] || 0) + mw
+
+  // sum of net exports should be ~0; a large residual means gen and demand are
+  // on inconsistent bases (it gets silently absorbed at the VIC hub).
+  const imbalance = regions.reduce((s, reg) => s + der[reg].netExport, 0)
+  return { regions, der, netExport, flows, out, inc, sourceTotals, imbalance }
+}
+
+export function snapshotToDot(snapshot, { round = true } = {}) {
+  const r = n => (round ? Math.round(n) : n)
+  const { regions, der, flows, out, sourceTotals } = analyse(snapshot)
   const sourceLabels = SOURCE_ORDER.filter(l => sourceTotals[l] > 0)
 
   // ---- assemble DOT ----
@@ -224,7 +236,30 @@ export function buildSnapshot(powerResponse, demandResponse, timeIso) {
   return { time: timeIso, regions }
 }
 
-async function fetchLive() {
+// Dump the raw API series so we can see exactly what the feed returned per
+// region (used by --debug to diagnose implausible values).
+function dumpRaw(powerResponse, demandResponse) {
+  console.error('\n--- raw generation by region/fueltech (latest MW) ---')
+  const byRegion = {}
+  eachSeries(powerResponse, (region, cols, mw) => {
+    const code = cols.fueltech || cols.fueltech_group || '?'
+    ;(byRegion[region] ||= []).push(`${code}=${Math.round(mw)}`)
+  })
+  for (const reg of REGIONS) if (byRegion[reg]) console.error(`  ${reg}: ${byRegion[reg].join(', ')}`)
+
+  console.error('\n--- raw demand series tail per region (last points) ---')
+  for (const series of demandResponse?.data || []) {
+    for (const res of series?.results || []) {
+      const region = REGION_OF[(res.columns || {}).network_region]
+      if (!region) continue
+      const tail = (res.data || []).slice(-6).map(p => (Array.isArray(p) ? p[1] : p?.value)).join(', ')
+      console.error(`  ${region}: [${tail}]`)
+    }
+  }
+  console.error('')
+}
+
+async function fetchLive({ debug = false } = {}) {
   if (!process.env.OPENELECTRICITY_API_KEY)
     throw new Error('OPENELECTRICITY_API_KEY is not set. Get a free key at https://platform.openelectricity.org.au')
 
@@ -253,7 +288,32 @@ async function fetchLive() {
   const power = await client.getNetworkData('NEM', ['power'], { ...window, secondaryGrouping: ['fueltech'] })
   const demand = await client.getMarket('NEM', ['demand'], { ...window })
 
+  if (debug) dumpRaw(power.response, demand.response)
   return buildSnapshot(power.response, demand.response, new Date().toISOString())
+}
+
+// Per-region summary + physical sanity checks, printed to stderr.
+function printDiagnostics(snapshot) {
+  const { regions, der, flows, imbalance } = analyse(snapshot)
+  const pad = (s, n) => String(s).padStart(n)
+  console.error('\n  region   gen(grid)   rooftop   demand   net export')
+  let genT = 0, demT = 0
+  for (const reg of regions) {
+    const d = der[reg]
+    genT += d.gridGen; demT += d.demandOp
+    const sign = d.netExport >= 0 ? '+' : ''
+    console.error(`  ${reg.padEnd(6)} ${pad(Math.round(d.gridGen), 9)} ${pad(Math.round(d.rooftop), 9)} ${pad(Math.round(d.demandOp), 8)} ${pad(sign + Math.round(d.netExport), 12)}`)
+  }
+  console.error(`  ${'NEM'.padEnd(6)} ${pad(Math.round(genT), 9)} ${''.padEnd(9)} ${pad(Math.round(demT), 8)}`)
+  console.error('\n  corridor flows:')
+  for (const f of flows) {
+    const cap = CORRIDOR_CAP[f.id]
+    const warn = cap && f.mw > cap ? `  ⚠ exceeds ~${cap} MW nominal limit` : ''
+    console.error(`    ${f.from} → ${f.to}: ${Math.round(f.mw)} MW${warn}`)
+  }
+  if (Math.abs(imbalance) > 50)
+    console.error(`\n  ⚠ gen−demand imbalance ${Math.round(imbalance)} MW: generation and demand look to be on inconsistent bases; some region's numbers are off.`)
+  console.error('')
 }
 
 // ---------------------------------------------------------------------------
@@ -277,10 +337,12 @@ async function main() {
   const argv = process.argv.slice(2)
   const demo = argv.includes('--demo')
   const showSnapshot = argv.includes('--snapshot')
+  const debug = argv.includes('--debug')
   try {
-    const snapshot = demo ? DEMO : await fetchLive()
+    const snapshot = demo ? DEMO : await fetchLive({ debug })
     if (showSnapshot) console.error(JSON.stringify(snapshot, null, 2))
     console.error(`# NEM snapshot @ ${snapshot.time}${demo ? ' (demo fixture)' : ''}`)
+    printDiagnostics(snapshot)                       // per-region table + sanity checks
     console.log(snapshotToDot(snapshot))
   } catch (err) {
     console.error('Error:', err.message)

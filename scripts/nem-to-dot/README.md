@@ -35,8 +35,14 @@ empty and **Unit Suffix** to ` MW` so the labels read `1900 MW` instead of
    (or `npm run live` with the env var set). Diagnostics go to **stderr**, the
    DOT to **stdout**, so you can redirect it: `... > nem.dot`.
 
-Add `--snapshot` to also print the normalised snapshot (per-region sources and
-demand) to stderr — handy for sanity-checking the numbers.
+Every run prints a per-region table (grid generation, rooftop, demand, net
+export) plus corridor flows to **stderr**, and warns when a flow exceeds a
+corridor's nominal limit or when generation and demand don't balance — a quick
+way to spot bad input data. Add:
+
+- `--snapshot` — also dump the normalised snapshot (per-region sources + demand).
+- `--debug` — also dump the *raw* API series per region (each fueltech's MW and
+  the demand series tail), for diagnosing an implausible number.
 
 > Uses the [`openelectricity`][npm] client (v0.9.x). Note that version takes
 > `secondaryGrouping` (singular) — the script already accounts for this.
