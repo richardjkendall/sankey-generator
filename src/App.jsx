@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import styled from 'styled-components'
 
-import Sankey from './Sankey' 
+import Sankey from './Sankey'
 import InjectContainerSize from './InjectContainerSize'
+import { useLocalStorage } from './useLocalStorage'
 
 import { parse } from 'dotparser-normalized'
 import Editor from 'react-simple-code-editor'
@@ -142,6 +143,20 @@ const UISankeySection = styled.div`
   width: calc(100% - 450px);
 `;
 
+const SavedGraphsBar = styled.div`
+  display: flex;
+  gap: 5px;
+  margin-bottom: 10px;
+
+  select {
+    flex-grow: 1;
+  }
+
+  button {
+    margin-bottom: 0;
+  }
+`;
+
 const SettingsForm = styled.form`
   margin-top: 10px;
 
@@ -156,8 +171,10 @@ const SettingsForm = styled.form`
 `;
 
 function App() {
-  const [liveCode, setLiveCode] = useState("");
-  const [codeSnapshot, setCodeSnapshot] = useState("");
+  // the graph source is persisted to localStorage so work survives a reload;
+  // the default config seeds it the first time the app is opened
+  const [liveCode, setLiveCode] = useLocalStorage("sankey.code", config);
+  const [codeSnapshot, setCodeSnapshot] = useState(liveCode);
   const [parseError, setParseError] = useState({});
 
   const sankeyRef = useRef();
@@ -165,20 +182,19 @@ function App() {
   const [totals, setTotals] = useState([]);
   const [categories, setCategories] = useState([]);
 
-  const [unitPrefix, setUnitPrefix] = useState("$");
-  const [unitSuffix, setUnitSuffix] = useState("b");
+  // display settings, also persisted
+  const [unitPrefix, setUnitPrefix] = useLocalStorage("sankey.unitPrefix", "$");
+  const [unitSuffix, setUnitSuffix] = useLocalStorage("sankey.unitSuffix", "b");
 
   // original colours ["#fafa6e", "#2a4858"]
   // new first colour #f97193
-  const [firstColour, setFirstColour] = useState("#eab010");      // #eab010
-  const [secondColour, setSecondColour] = useState("#09a0f1");    // #09a0f1
-  const [nodeMargin, setNodeMargin] = useState(15);
+  const [firstColour, setFirstColour] = useLocalStorage("sankey.firstColour", "#eab010");      // #eab010
+  const [secondColour, setSecondColour] = useLocalStorage("sankey.secondColour", "#09a0f1");    // #09a0f1
+  const [nodeMargin, setNodeMargin] = useLocalStorage("sankey.nodeMargin", 15);
 
-  // on load, set the default config
-  useEffect(() => {
-    setLiveCode(config);
-    setCodeSnapshot(config);
-  }, []);
+  // a named library of saved diagrams, keyed by name
+  const [savedGraphs, setSavedGraphs] = useLocalStorage("sankey.savedGraphs", {});
+  const [selectedGraph, setSelectedGraph] = useState("");
 
   // we need to parse the code when the snapshot changes
   useEffect(() => { 
@@ -343,11 +359,71 @@ function App() {
       .map((line, i) => `<span class='editorLineNumber'>${i + 1}</span>${line}`)
       .join("\n");
 
+  // save the current code + settings under a user-supplied name
+  const saveCurrentGraph = () => {
+    const name = window.prompt("Name this diagram:", selectedGraph);
+    if(!name) {
+      return;
+    }
+    setSavedGraphs({
+      ...savedGraphs,
+      [name]: {
+        code: liveCode,
+        unitPrefix,
+        unitSuffix,
+        firstColour,
+        secondColour,
+        nodeMargin
+      }
+    });
+    setSelectedGraph(name);
+  }
+
+  // load a saved diagram back into the editor and settings
+  const loadGraph = (name) => {
+    setSelectedGraph(name);
+    const graph = savedGraphs[name];
+    if(!graph) {
+      return;
+    }
+    setLiveCode(graph.code);
+    setCodeSnapshot(graph.code);    // trigger a redraw
+    setUnitPrefix(graph.unitPrefix);
+    setUnitSuffix(graph.unitSuffix);
+    setFirstColour(graph.firstColour);
+    setSecondColour(graph.secondColour);
+    setNodeMargin(graph.nodeMargin);
+  }
+
+  // remove the currently selected saved diagram
+  const deleteGraph = () => {
+    if(!selectedGraph || !savedGraphs[selectedGraph]) {
+      return;
+    }
+    // eslint-disable-next-line no-unused-vars
+    const { [selectedGraph]: _removed, ...rest } = savedGraphs;
+    setSavedGraphs(rest);
+    setSelectedGraph("");
+  }
+
   return (
     <>
       <h1>Sankey Diagram Creator</h1>
       <UILayout>
         <UIEditorSection>
+          <SavedGraphsBar>
+            <select
+              value={selectedGraph}
+              onChange={e => loadGraph(e.target.value)}
+            >
+              <option value="">— Saved diagrams —</option>
+              {Object.keys(savedGraphs).sort().map(name => (
+                <option key={name} value={name}>{name}</option>
+              ))}
+            </select>
+            <button type="button" onClick={saveCurrentGraph}>Save</button>
+            <button type="button" onClick={deleteGraph} disabled={!selectedGraph}>Delete</button>
+          </SavedGraphsBar>
           <button onClick={() => {setCodeSnapshot(liveCode)}}>Draw</button>
           {parseError.message && <ErrorContainer>
             <p>{parseError.message}</p>
