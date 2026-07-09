@@ -39,22 +39,25 @@ const REGION_OF = { QLD1: 'QLD', NSW1: 'NSW', VIC1: 'VIC', SA1: 'SA', TAS1: 'TAS
 
 // OpenElectricity fueltech code -> display bucket. `null` = a load or a series
 // we compute ourselves (imports/exports), so it is skipped as a source.
+// Codes are OpenElectricity UnitFueltechType values (secondaryGrouping: fueltech).
 const FUEL_BUCKET = {
   coal_black: 'Black Coal',
   coal_brown: 'Brown Coal',
-  gas_ccgt: 'Gas', gas_ocgt: 'Gas', gas_steam: 'Gas', gas_recip: 'Gas', gas_wcmg: 'Gas', gas_lfg: 'Gas',
+  gas_ccgt: 'Gas', gas_ocgt: 'Gas', gas_steam: 'Gas', gas_recip: 'Gas', gas_wcmg: 'Gas',
   distillate: 'Distillate',
-  hydro: 'Hydro',
-  wind: 'Wind',
-  solar_utility: 'Solar (utility)',
+  hydro: 'Hydro', hydro_and_storage: 'Hydro',
+  wind: 'Wind', wind_offshore: 'Wind',
+  solar_utility: 'Solar (utility)', solar_thermal: 'Solar (utility)', solar: 'Solar (utility)',
   solar_rooftop: 'Rooftop Solar',
   bioenergy_biomass: 'Bioenergy', bioenergy_biogas: 'Bioenergy',
-  battery_discharging: 'Battery',
-  // loads / self-computed — not generation sources:
-  battery_charging: null, pumps: null, imports: null, exports: null, interconnector: null,
+  battery: 'Battery', battery_discharging: 'Battery', aggregator_vpp: 'Battery',
+  nuclear: 'Other', other: 'Other',
+  // loads / self-computed — never a generation source, so skipped:
+  battery_charging: null, pumps: null, aggregator_dr: null,
+  imports: null, exports: null, interconnector: null,
 }
-// left-to-right order of source rows in the diagram
-const SOURCE_ORDER = ['Black Coal', 'Brown Coal', 'Gas', 'Distillate', 'Hydro', 'Wind', 'Solar (utility)', 'Rooftop Solar', 'Bioenergy', 'Battery']
+// left-to-right order of source rows in the diagram (unknown codes fall to 'Other')
+const SOURCE_ORDER = ['Black Coal', 'Brown Coal', 'Gas', 'Distillate', 'Hydro', 'Wind', 'Solar (utility)', 'Rooftop Solar', 'Bioenergy', 'Battery', 'Other']
 
 // ---------------------------------------------------------------------------
 // Pure core (unit-testable, no network)
@@ -177,28 +180,48 @@ export function snapshotToDot(snapshot, { round = true } = {}) {
 // If the API response shape ever drifts, this is the only function to adjust.
 // ---------------------------------------------------------------------------
 
-// Pull the value of the most recent interval out of a timeseries result.
+// Pull the most recent NON-NULL value out of a timeseries result. The newest
+// interval is frequently still null (not yet finalised), so scan backwards.
 function latestValue(result) {
   const data = result?.data || result?.values || []
-  if (!data.length) return 0
-  const last = data[data.length - 1]
-  const v = Array.isArray(last) ? last[1] : (last?.value ?? last?.[1] ?? 0)
-  return Number(v) || 0
+  for (let i = data.length - 1; i >= 0; i--) {
+    const pt = data[i]
+    const v = Array.isArray(pt) ? pt[1] : (pt?.value ?? pt?.[1])
+    if (v != null && Number.isFinite(Number(v))) return Number(v)
+  }
+  return 0
 }
 
-function normaliseSeries(response, pick) {
-  // response.data -> [ series ] ; series.results -> [ { columns, data } ]
-  const acc = {}
+// response.data -> [ series ] ; series.results -> [ { columns, data } ]
+function eachSeries(response, pick) {
   for (const series of response?.data || []) {
     for (const res of series?.results || []) {
       const cols = res.columns || res.groupings || {}
       const region = REGION_OF[cols.network_region] || REGION_OF[cols.region]
       if (!region) continue
-      const val = latestValue(res)
-      pick(acc, region, cols, val)
+      pick(region, cols, latestValue(res))
     }
   }
-  return acc
+}
+
+// Turn the two raw API responses into a normalised snapshot. Pure — no network,
+// so it can be tested with synthetic payloads.
+export function buildSnapshot(powerResponse, demandResponse, timeIso) {
+  const regions = {}
+  for (const reg of REGIONS) regions[reg] = { sources: {}, demandOp: 0 }
+
+  eachSeries(powerResponse, (region, cols, mw) => {
+    if (mw <= 0) return                                  // ignore loads / no output
+    const code = cols.fueltech || cols.fueltech_group || cols.fueltech_id
+    const bucket = code in FUEL_BUCKET ? FUEL_BUCKET[code] : 'Other'
+    if (!bucket) return                                  // explicit load code -> skip
+    regions[region].sources[bucket] = (regions[region].sources[bucket] || 0) + mw
+  })
+  eachSeries(demandResponse, (region, _cols, mw) => {
+    regions[region].demandOp = mw
+  })
+
+  return { time: timeIso, regions }
 }
 
 async function fetchLive() {
@@ -213,30 +236,24 @@ async function fetchLive() {
   }
   const client = new OpenElectricityClient()
 
-  // last ~30 minutes so we always land at least one 5-minute interval
-  const end = new Date()
-  const start = new Date(end.getTime() - 30 * 60 * 1000)
-  const iso = d => d.toISOString().slice(0, 19)
-  const window = { interval: '5m', dateStart: iso(start), dateEnd: iso(end), primaryGrouping: 'network_region' }
+  // The NEM runs on fixed AEST (UTC+10, no daylight saving), and the API expects
+  // network-local timestamps. Request the last few hours in AEST and take the
+  // most recent finalised interval per series.
+  const AEST_OFFSET_MS = 10 * 60 * 60 * 1000
+  const nowAest = new Date(Date.now() + AEST_OFFSET_MS)
+  const fmt = d => d.toISOString().slice(0, 19)                       // wall-clock string, no offset
+  const window = {
+    interval: '5m',
+    dateStart: fmt(new Date(nowAest.getTime() - 3 * 60 * 60 * 1000)), // 3h back
+    dateEnd: fmt(new Date(nowAest.getTime() + 15 * 60 * 1000)),       // slightly ahead to include the current interval
+    primaryGrouping: 'network_region',
+  }
 
-  const power = await client.getNetworkData('NEM', ['power'], { ...window, secondaryGroupings: ['fueltech'] })
+  // NOTE: 0.9.x uses `secondaryGrouping` (singular, an array), not `secondaryGroupings`.
+  const power = await client.getNetworkData('NEM', ['power'], { ...window, secondaryGrouping: ['fueltech'] })
   const demand = await client.getMarket('NEM', ['demand'], { ...window })
 
-  const regions = {}
-  for (const reg of REGIONS) regions[reg] = { sources: {}, demandOp: 0 }
-
-  normaliseSeries(power.response, (_acc, region, cols, mw) => {
-    if (mw <= 0) return
-    const code = cols.fueltech || cols.fueltech_group || cols.fueltech_id
-    const bucket = code in FUEL_BUCKET ? FUEL_BUCKET[code] : 'Other'
-    if (!bucket) return
-    regions[region].sources[bucket] = (regions[region].sources[bucket] || 0) + mw
-  })
-  normaliseSeries(demand.response, (_acc, region, _cols, mw) => {
-    regions[region].demandOp = mw
-  })
-
-  return { time: end.toISOString(), regions }
+  return buildSnapshot(power.response, demand.response, new Date().toISOString())
 }
 
 // ---------------------------------------------------------------------------

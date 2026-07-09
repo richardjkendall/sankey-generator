@@ -38,6 +38,20 @@ empty and **Unit Suffix** to ` MW` so the labels read `1900 MW` instead of
 Add `--snapshot` to also print the normalised snapshot (per-region sources and
 demand) to stderr — handy for sanity-checking the numbers.
 
+> Uses the [`openelectricity`][npm] client (v0.9.x). Note that version takes
+> `secondaryGrouping` (singular) — the script already accounts for this.
+
+## Tests
+
+```bash
+npm install    # includes the dev dependency used by the tests
+npm test
+```
+
+Covers the interconnector decomposition, snapshot normalisation from a synthetic
+API payload (null handling, fueltech merging, load-skipping), and that the
+generated DOT parses and balances. None of it needs a key or network.
+
 ## How the interconnectors are worked out
 
 The NEM regions form a **tree**:
@@ -67,3 +81,4 @@ that's the only function to adjust; the rest of the pipeline
 (`corridorFlows`, `snapshotToDot`) is pure and covered by the `--demo` fixture.
 
 [oe]: https://openelectricity.org.au
+[npm]: https://www.npmjs.com/package/openelectricity

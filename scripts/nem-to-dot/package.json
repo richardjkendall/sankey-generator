@@ -6,9 +6,13 @@
   "bin": { "nem-to-dot": "./nem-to-dot.mjs" },
   "scripts": {
     "demo": "node nem-to-dot.mjs --demo",
-    "live": "node nem-to-dot.mjs"
+    "live": "node nem-to-dot.mjs",
+    "test": "node test.mjs"
   },
   "dependencies": {
-    "openelectricity": "^1.0.0"
+    "openelectricity": "^0.9.1"
+  },
+  "devDependencies": {
+    "dotparser-normalized": "^0.1.0"
   }
 }
