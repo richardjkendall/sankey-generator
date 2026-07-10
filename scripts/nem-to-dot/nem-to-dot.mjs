@@ -61,6 +61,17 @@ const FUEL_BUCKET = {
 // left-to-right order of source rows in the diagram (unknown codes fall to 'Other')
 const SOURCE_ORDER = ['Black Coal', 'Brown Coal', 'Gas', 'Distillate', 'Hydro', 'Wind', 'Solar (utility)', 'Rooftop Solar', 'Bioenergy', 'Battery', 'Other']
 
+// Grid LOADS captured from the fueltech feed (measured, not generation sources).
+const LOAD_BUCKET = { battery_charging: 'Battery charging', pumps: 'Pumped hydro' }
+
+// End-use split of the remaining (non-storage) consumption. These sector shares
+// are INDICATIVE annual NEM figures (2024: industrial ~32%, residential ~28%,
+// commercial ~26%, other ~14%) applied as a flat estimate — real-time sectoral
+// demand is not published, so these rows are labelled "(est.)".
+const SECTOR_SHARES = { Residential: 0.28, Commercial: 0.26, Industrial: 0.32, Other: 0.14 }
+// left-to-right order of end-use rows
+const END_USE_ORDER = ['Battery charging', 'Pumped hydro', 'Residential (est.)', 'Commercial (est.)', 'Industrial (est.)', 'Other (est.)']
+
 // ---------------------------------------------------------------------------
 // Pure core (unit-testable, no network)
 // ---------------------------------------------------------------------------
@@ -135,8 +146,26 @@ export function analyse(snapshot) {
   const inc = Object.fromEntries(regions.map(reg => [reg, 0]))
   for (const f of flows) { out[f.from] += f.mw; inc[f.to] += f.mw }
 
-  // consumption served in each region = generation kept in-region + imports.
-  for (const reg of regions) der[reg].consumption = der[reg].totalGen - out[reg] + inc[reg]
+  // consumption served in each region = generation kept in-region + imports,
+  // then split into end uses: measured storage loads (battery charging, pumping)
+  // plus an estimated sector split of the remainder.
+  for (const reg of regions) {
+    const C = der[reg].totalGen - out[reg] + inc[reg]
+    der[reg].consumption = C
+    const loads = snapshot.regions[reg].loads || {}
+    let bc = loads['Battery charging'] || 0
+    let ph = loads['Pumped hydro'] || 0
+    if (bc + ph > C && bc + ph > 0) { const k = C / (bc + ph); bc *= k; ph *= k } // clamp to consumption
+    const consumer = Math.max(0, C - bc - ph)
+    der[reg].endUse = {
+      'Battery charging': bc,
+      'Pumped hydro': ph,
+      'Residential (est.)': consumer * SECTOR_SHARES.Residential,
+      'Commercial (est.)': consumer * SECTOR_SHARES.Commercial,
+      'Industrial (est.)': consumer * SECTOR_SHARES.Industrial,
+      'Other (est.)': consumer * SECTOR_SHARES.Other,
+    }
+  }
 
   const sourceTotals = {}
   for (const reg of regions)
@@ -178,6 +207,19 @@ export function snapshotToDot(snapshot, { round = true } = {}) {
   L.push('  }')
   L.push('')
 
+  // national totals per end-use category (only render categories that occur)
+  const endUseTotals = {}
+  for (const reg of regions)
+    for (const [label, mw] of Object.entries(der[reg].endUse))
+      endUseTotals[label] = (endUseTotals[label] || 0) + mw
+  const endUseLabels = END_USE_ORDER.filter(l => r(endUseTotals[l] || 0) > 0)
+
+  L.push('  subgraph enduse {')
+  L.push('    label = "End use";')
+  for (const label of endUseLabels) L.push(`    e_${slug(label)} [label="${label}"];`)
+  L.push('  }')
+  L.push('')
+
   const edge = (from, to, mw) => { if (r(mw) > 0) L.push(`  ${from} -- ${to} [weight=${r(mw)}];`) }
 
   L.push('  // fuel -> state generation (MW)')
@@ -192,6 +234,10 @@ export function snapshotToDot(snapshot, { round = true } = {}) {
   L.push('')
   L.push('  // interconnector delivered into the importing state')
   for (const f of flows) edge(`i${f.id}`, `d${f.to}`, f.mw)
+  L.push('')
+  L.push('  // state consumption -> end use (battery charging & pumping measured; sectors estimated)')
+  for (const reg of regions)
+    for (const label of endUseLabels) edge(`d${reg}`, `e_${slug(label)}`, der[reg].endUse[label] || 0)
   L.push('}')
   return L.join('\n')
 }
@@ -233,13 +279,17 @@ function eachSeries(response, pick) {
 // is kept only as a diagnostic cross-check.
 export function buildSnapshot(powerResponse, flowResponse, demandResponse, timeIso) {
   const regions = {}
-  for (const reg of REGIONS) regions[reg] = { sources: {}, imports: 0, exports: 0, demandOp: 0 }
+  for (const reg of REGIONS) regions[reg] = { sources: {}, loads: {}, imports: 0, exports: 0, demandOp: 0 }
 
   eachSeries(powerResponse, (region, cols, mw) => {
-    if (mw <= 0) return                                  // ignore loads / no output
     const code = cols.fueltech || cols.fueltech_group || cols.fueltech_id
+    if (code in LOAD_BUCKET) {                            // measured grid load (charging/pumping)
+      if (mw > 0) regions[region].loads[LOAD_BUCKET[code]] = (regions[region].loads[LOAD_BUCKET[code]] || 0) + mw
+      return
+    }
+    if (mw <= 0) return                                  // no output / net series
     const bucket = code in FUEL_BUCKET ? FUEL_BUCKET[code] : 'Other'
-    if (!bucket) return                                  // explicit load / net code -> skip
+    if (!bucket) return                                  // explicit net code -> skip
     regions[region].sources[bucket] = (regions[region].sources[bucket] || 0) + mw
   })
 
@@ -352,9 +402,9 @@ function printDiagnostics(snapshot) {
 const DEMO = {
   time: '2026-07-09T12:30:00+10:00',
   regions: {
-    QLD: { demandOp: 5500, sources: { 'Black Coal': 3800, Gas: 500, Hydro: 120, Wind: 300, 'Solar (utility)': 1300, 'Rooftop Solar': 1900, Battery: 80 } },
-    NSW: { demandOp: 8300, sources: { 'Black Coal': 5200, Gas: 150, Hydro: 350, Wind: 700, 'Solar (utility)': 900, 'Rooftop Solar': 2100, Battery: 100 } },
-    VIC: { demandOp: 4350, sources: { 'Brown Coal': 3200, Gas: 80, Hydro: 220, Wind: 800, 'Solar (utility)': 300, 'Rooftop Solar': 550, Battery: 50 } },
+    QLD: { demandOp: 5500, sources: { 'Black Coal': 3800, Gas: 500, Hydro: 120, Wind: 300, 'Solar (utility)': 1300, 'Rooftop Solar': 1900, Battery: 80 }, loads: { 'Battery charging': 400, 'Pumped hydro': 200 } },
+    NSW: { demandOp: 8300, sources: { 'Black Coal': 5200, Gas: 150, Hydro: 350, Wind: 700, 'Solar (utility)': 900, 'Rooftop Solar': 2100, Battery: 100 }, loads: { 'Battery charging': 300 } },
+    VIC: { demandOp: 4350, sources: { 'Brown Coal': 3200, Gas: 80, Hydro: 220, Wind: 800, 'Solar (utility)': 300, 'Rooftop Solar': 550, Battery: 50 }, loads: { 'Pumped hydro': 150 } },
     SA: { demandOp: 1300, sources: { Gas: 250, Wind: 900, 'Solar (utility)': 350, 'Rooftop Solar': 500 } },
     TAS: { demandOp: 1300, sources: { Hydro: 950, Wind: 150 } },
   },

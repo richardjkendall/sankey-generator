@@ -3,7 +3,7 @@
 // Run: node test.mjs   (uses the repo's dotparser-normalized to check the DOT parses)
 import assert from 'node:assert/strict'
 import { parse } from 'dotparser-normalized'
-import { corridorFlows, buildSnapshot, snapshotToDot } from './nem-to-dot.mjs'
+import { corridorFlows, buildSnapshot, snapshotToDot, analyse } from './nem-to-dot.mjs'
 
 let passed = 0
 const ok = (name) => { console.log('  ok -', name); passed++ }
@@ -60,7 +60,21 @@ assert.equal(snap.regions.NSW.sources['Battery'], 50, 'only battery_discharging 
 assert.equal(snap.regions.NSW.demandOp, 7000)
 assert.equal(snap.regions.NSW.netInterchange, -600, 'net interchange = exports - imports')
 assert.equal(snap.regions.VIC.netInterchange, 600, 'VIC net export = 800 - 200')
-ok('buildSnapshot normalises fuel, merges, skips loads/nets, and reads measured flow')
+assert.equal(snap.regions.NSW.loads['Battery charging'], 400, 'battery_charging captured as a measured load')
+ok('buildSnapshot normalises fuel, merges, skips nets, reads flow, captures loads')
+
+// --- 2b. end-use split: measured storage + estimated sectors, fully allocates consumption ---
+{
+  const { der } = analyse(snap)
+  const eu = der.NSW.endUse
+  const C = der.NSW.consumption
+  assert.equal(Math.round(eu['Battery charging']), 400, 'battery charging shown as end use')
+  const total = Object.values(eu).reduce((a, b) => a + b, 0)
+  assert.ok(Math.abs(total - C) < 1e-6, 'end uses sum to consumption (fully allocated)')
+  const consumer = C - 400
+  assert.ok(Math.abs(eu['Industrial (est.)'] - consumer * 0.32) < 1e-6, 'sector share applied to non-storage remainder')
+  ok('end-use split allocates all consumption (measured storage + estimated sectors)')
+}
 
 // --- 3. DOT parses and every node balances (max in/out consistent) ---
 {

@@ -8,7 +8,7 @@ every interconnector's flow and direction, and prints a DOT graph you paste
 straight into the tool's editor.
 
 ```
-Sources (fuel)  →  Generation by state  →  Interconnectors  →  Consumption (demand)
+Sources (fuel) → Generation by state → Interconnectors → Consumption (demand) → End use
 ```
 
 ## Try it now (no key, no network)
@@ -88,6 +88,20 @@ operational demand alongside as a cross-check (the two differ by rooftop + losse
 
 The `--demo` fixture has no flow data, so it falls back to `gen − demand`; that
 fixture is deliberately constructed to balance.
+
+## End-use column (where the demand goes)
+
+Each region's consumption is split into an **End use** column:
+
+- **Battery charging** and **Pumped hydro** — *measured*, straight from the
+  fueltech feed (the storage/pumping load drawing off the grid, e.g. soaking up
+  midday solar).
+- **Residential / Commercial / Industrial / Other** — *estimated*. Real-time
+  sectoral demand is not published, so the non-storage remainder is split using
+  indicative NEM annual shares (2024: industrial ~32%, residential ~28%,
+  commercial ~26%, other ~14%) in `SECTOR_SHARES`. These rows are labelled
+  `(est.)`; the estimate also absorbs transmission losses and rooftop-served
+  load, so treat it as illustrative, not metered. Adjust the shares to taste.
 
 ## If the live numbers ever look off
 
